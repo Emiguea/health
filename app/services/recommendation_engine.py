@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from flask import current_app
+from sqlalchemy import func, text
 from app.extensions import db
 from app.models.user import User, UserTasteTag
 from app.models.recipe import Recipe, RecipeNutrition
@@ -9,6 +10,7 @@ from app.models.recommendation import (
 from app.services.recommendation_service import (
     collaborative_service, association_service
 )
+from app.utils.atomic_ops import atomic_ops
 
 
 class RecommendationEngine:
@@ -32,36 +34,13 @@ class RecommendationEngine:
         return query.order_by(RecommendationCache.score.desc()).all()
     
     def _save_recommendations_to_cache(self, user_id, recommendations, recommendation_type):
-        cutoff_time = datetime.now() - timedelta(seconds=self.cache_ttl)
-        RecommendationCache.query.filter(
-            RecommendationCache.user_id == user_id,
-            RecommendationCache.recommendation_type == recommendation_type,
-            RecommendationCache.created_at < cutoff_time
-        ).delete()
-        
-        for rec in recommendations:
-            existing = RecommendationCache.query.filter_by(
-                user_id=user_id,
-                recipe_id=rec['recipe_id'],
-                recommendation_type=recommendation_type
-            ).first()
-            
-            if existing:
-                existing.score = rec['score']
-                existing.reason = rec.get('reason')
-                existing.created_at = datetime.now()
-            else:
-                cache_item = RecommendationCache(
-                    user_id=user_id,
-                    recipe_id=rec['recipe_id'],
-                    score=rec['score'],
-                    recommendation_type=recommendation_type,
-                    reason=rec.get('reason'),
-                    expires_at=datetime.now() + timedelta(seconds=self.cache_ttl)
-                )
-                db.session.add(cache_item)
-        
-        db.session.commit()
+        cache_ttl = timedelta(seconds=self.cache_ttl)
+        atomic_ops.save_recommendations_atomic(
+            user_id=user_id,
+            recommendations=recommendations,
+            recommendation_type=recommendation_type,
+            cache_ttl=cache_ttl
+        )
     
     def get_personalized_recommendations(self, user_id, use_cache=True):
         if use_cache:
@@ -228,30 +207,15 @@ class RecommendationEngine:
         elif rating and interaction_type == 'feedback_negative':
             base_score = base_score * ((6 - rating) / 5.0)
         
-        for ingredient in ingredients:
-            preference = UserPreference.query.filter_by(
-                user_id=user_id,
-                ingredient_name=ingredient
-            ).first()
-            
-            if preference:
-                preference.preference_score = max(
-                    min(preference.preference_score + base_score, 5.0),
-                    -5.0
-                )
-                preference.frequency += 1
-                preference.last_interaction = datetime.now()
-            else:
-                new_preference = UserPreference(
-                    user_id=user_id,
-                    ingredient_name=ingredient,
-                    preference_score=base_score,
-                    frequency=1,
-                    last_interaction=datetime.now()
-                )
-                db.session.add(new_preference)
+        now = datetime.now()
         
-        db.session.commit()
+        ingredients_with_scores = [(ingredient, base_score) for ingredient in ingredients]
+        
+        atomic_ops.batch_update_user_preferences(
+            user_id=user_id,
+            ingredients_with_scores=ingredients_with_scores,
+            now=now
+        )
 
 
 recommendation_engine = RecommendationEngine()

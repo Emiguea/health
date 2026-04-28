@@ -6,6 +6,7 @@ from app.models.recommendation import Favorite, UserPreference
 from app.utils.response import APIResponse
 from app.utils.decorators import token_required
 from app.services.recommendation_engine import recommendation_engine
+from app.utils.atomic_ops import atomic_ops
 
 
 @api_blueprint.route('/favorites', methods=['GET'])
@@ -35,46 +36,48 @@ def get_favorites(current_user):
 @api_blueprint.route('/favorites/<int:recipe_id>', methods=['POST'])
 @token_required
 def add_favorite(current_user, recipe_id):
-    existing = Favorite.query.filter_by(
-        user_id=current_user.id,
-        recipe_id=recipe_id
-    ).first()
-    
-    if existing:
-        return jsonify(APIResponse.error('已收藏该食谱', 400)), 400
-    
-    favorite = Favorite(
-        user_id=current_user.id,
-        recipe_id=recipe_id
-    )
-    db.session.add(favorite)
-    
-    recommendation_engine.update_user_preference_from_interaction(
-        user_id=current_user.id,
-        recipe_id=recipe_id,
-        interaction_type='favorite'
-    )
-    
-    db.session.commit()
-    
-    return jsonify(APIResponse.success(favorite.to_dict(), '收藏成功')), 201
+    try:
+        inserted = atomic_ops.add_favorite_atomic(
+            user_id=current_user.id,
+            recipe_id=recipe_id
+        )
+        
+        if not inserted:
+            return jsonify(APIResponse.error('已收藏该食谱', 400)), 400
+        
+        recommendation_engine.update_user_preference_from_interaction(
+            user_id=current_user.id,
+            recipe_id=recipe_id,
+            interaction_type='favorite'
+        )
+        
+        favorite = Favorite.query.filter_by(
+            user_id=current_user.id,
+            recipe_id=recipe_id
+        ).first()
+        
+        return jsonify(APIResponse.success(favorite.to_dict(), '收藏成功')), 201
+        
+    except Exception as e:
+        return jsonify(APIResponse.error(f'收藏失败: {str(e)}', 500)), 500
 
 
 @api_blueprint.route('/favorites/<int:recipe_id>', methods=['DELETE'])
 @token_required
 def remove_favorite(current_user, recipe_id):
-    favorite = Favorite.query.filter_by(
-        user_id=current_user.id,
-        recipe_id=recipe_id
-    ).first()
-    
-    if not favorite:
-        return jsonify(APIResponse.error('未收藏该食谱', 404)), 404
-    
-    db.session.delete(favorite)
-    db.session.commit()
-    
-    return jsonify(APIResponse.success(None, '取消收藏成功'))
+    try:
+        deleted = atomic_ops.remove_favorite_atomic(
+            user_id=current_user.id,
+            recipe_id=recipe_id
+        )
+        
+        if not deleted:
+            return jsonify(APIResponse.error('未收藏该食谱', 404)), 404
+        
+        return jsonify(APIResponse.success(None, '取消收藏成功'))
+        
+    except Exception as e:
+        return jsonify(APIResponse.error(f'取消收藏失败: {str(e)}', 500)), 500
 
 
 @api_blueprint.route('/favorites/check/<int:recipe_id>', methods=['GET'])

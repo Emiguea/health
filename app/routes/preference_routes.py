@@ -1,9 +1,11 @@
 from flask import request, jsonify
+from sqlalchemy import text
 from app.routes import api_blueprint
 from app.extensions import db
 from app.models.recommendation import UserPreference
 from app.utils.response import APIResponse
 from app.utils.decorators import token_required
+from datetime import datetime
 
 
 @api_blueprint.route('/preferences', methods=['GET'])
@@ -46,22 +48,41 @@ def get_user_preferences(current_user):
 def update_preference(current_user, preference_id):
     data = request.get_json()
     
-    preference = UserPreference.query.filter_by(
-        id=preference_id,
-        user_id=current_user.id
-    ).first()
+    if 'preference_score' not in data:
+        return jsonify(APIResponse.error('缺少 preference_score 字段', 400)), 400
     
-    if not preference:
-        return jsonify(APIResponse.error('偏好记录不存在', 404)), 404
+    score = data['preference_score']
+    if score < -5 or score > 5:
+        return jsonify(APIResponse.error('preference_score 必须在 -5 到 5 之间', 400)), 400
     
-    if 'preference_score' in data:
-        score = data['preference_score']
-        if -5 <= score <= 5:
-            preference.preference_score = score
-    
-    db.session.commit()
-    
-    return jsonify(APIResponse.success(preference.to_dict(), '偏好更新成功'))
+    try:
+        stmt = text("""
+            UPDATE user_preferences 
+            SET preference_score = :score, updated_at = NOW()
+            WHERE id = :id AND user_id = :user_id
+        """)
+        
+        result = db.session.execute(stmt, {
+            'id': preference_id,
+            'user_id': current_user.id,
+            'score': score
+        })
+        
+        db.session.commit()
+        
+        if result.rowcount == 0:
+            return jsonify(APIResponse.error('偏好记录不存在', 404)), 404
+        
+        preference = UserPreference.query.filter_by(
+            id=preference_id,
+            user_id=current_user.id
+        ).first()
+        
+        return jsonify(APIResponse.success(preference.to_dict(), '偏好更新成功'))
+        
+    except Exception as e:
+        db.session.rollback()
+        return jsonify(APIResponse.error(f'更新失败: {str(e)}', 500)), 500
 
 
 @api_blueprint.route('/preferences/ingredient/<string:ingredient_name>', methods=['GET'])

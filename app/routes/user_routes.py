@@ -1,10 +1,12 @@
 from flask import request, jsonify
 from flask_jwt_extended import create_access_token, jwt_required, get_jwt_identity
+from sqlalchemy.exc import IntegrityError
 from app.routes import api_blueprint
 from app.extensions import db
 from app.models.user import User, TasteTag, UserTasteTag
 from app.utils.response import APIResponse
 from app.utils.decorators import validate_json, token_required
+from app.utils.atomic_ops import atomic_ops
 
 
 @api_blueprint.route('/auth/register', methods=['POST'])
@@ -12,33 +14,38 @@ from app.utils.decorators import validate_json, token_required
 def register():
     data = request.get_json()
     
-    if User.query.filter_by(username=data['username']).first():
-        return jsonify(APIResponse.error('用户名已存在', 400)), 400
-    
-    if User.query.filter_by(email=data['email']).first():
-        return jsonify(APIResponse.error('邮箱已被注册', 400)), 400
-    
-    user = User(
-        username=data['username'],
-        email=data['email'],
-        age=data.get('age'),
-        gender=data.get('gender'),
-        height=data.get('height'),
-        weight=data.get('weight'),
-        dietary_goals=data.get('dietary_goals'),
-        health_conditions=data.get('health_conditions')
-    )
-    user.set_password(data['password'])
-    
-    db.session.add(user)
-    db.session.commit()
-    
-    access_token = create_access_token(identity=user.id)
-    
-    return jsonify(APIResponse.success({
-        'user': user.to_dict(),
-        'access_token': access_token
-    }, '注册成功'))
+    try:
+        user = User(
+            username=data['username'],
+            email=data['email'],
+            age=data.get('age'),
+            gender=data.get('gender'),
+            height=data.get('height'),
+            weight=data.get('weight'),
+            dietary_goals=data.get('dietary_goals'),
+            health_conditions=data.get('health_conditions')
+        )
+        user.set_password(data['password'])
+        
+        db.session.add(user)
+        db.session.commit()
+        
+        access_token = create_access_token(identity=user.id)
+        
+        return jsonify(APIResponse.success({
+            'user': user.to_dict(),
+            'access_token': access_token
+        }, '注册成功'))
+        
+    except IntegrityError as e:
+        db.session.rollback()
+        error_msg = str(e)
+        if 'username' in error_msg.lower():
+            return jsonify(APIResponse.error('用户名已存在', 400)), 400
+        elif 'email' in error_msg.lower():
+            return jsonify(APIResponse.error('邮箱已被注册', 400)), 400
+        else:
+            return jsonify(APIResponse.error('注册失败，请重试', 400)), 400
 
 
 @api_blueprint.route('/auth/login', methods=['POST'])
@@ -100,37 +107,32 @@ def add_user_taste_tags(current_user):
     tags = data['tags']
     
     added_tags = []
+    
     for tag_data in tags:
         tag_name = tag_data.get('tag_name')
         if not tag_name:
             continue
         
-        tag = TasteTag.query.filter_by(tag_name=tag_name).first()
-        
-        if not tag:
-            tag = TasteTag(
+        try:
+            tag_id = atomic_ops.add_taste_tag_atomic(
+                user_id=current_user.id,
                 tag_name=tag_name,
                 tag_category=tag_data.get('tag_category'),
-                description=tag_data.get('description')
-            )
-            db.session.add(tag)
-            db.session.flush()
-        
-        existing = UserTasteTag.query.filter_by(
-            user_id=current_user.id,
-            tag_id=tag.id
-        ).first()
-        
-        if not existing:
-            user_tag = UserTasteTag(
-                user_id=current_user.id,
-                tag_id=tag.id,
+                description=tag_data.get('description'),
                 preference_score=tag_data.get('preference_score', 1.0)
             )
-            db.session.add(user_tag)
-            added_tags.append(user_tag.to_dict())
-    
-    db.session.commit()
+            
+            user_tag = UserTasteTag.query.filter_by(
+                user_id=current_user.id,
+                tag_id=tag_id
+            ).first()
+            
+            if user_tag:
+                added_tags.append(user_tag.to_dict())
+                
+        except IntegrityError:
+            db.session.rollback()
+            continue
     
     return jsonify(APIResponse.success(added_tags, '口味标签添加成功'))
 
