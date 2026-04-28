@@ -8,3 +8,5 @@ from app.routes.recommendation_routes import *
 from app.routes.preference_routes import *
 from app.routes.favorite_routes import *
 from app.routes.feedback_routes import *
+from app.routes.health_data_routes import *
+from app.routes.chronic_diet_routes import *
